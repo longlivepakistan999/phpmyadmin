@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """phpMyAdmin detection script.
 
-Usage:
-    python3 detect_phpmyadmin.py <domain>
-
-Examples:
+Single target:
     python3 detect_phpmyadmin.py example.com
     python3 detect_phpmyadmin.py https://example.com
-    python3 detect_phpmyadmin.py http://example.com:8080
+
+Batch scan:
+    python3 detect_phpmyadmin.py a.com b.com https://c.com
+    python3 detect_phpmyadmin.py -f domains.txt
+    cat domains.txt | python3 detect_phpmyadmin.py -f -
+    python3 detect_phpmyadmin.py -f domains.txt -t 20 -o results.txt
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 import ssl
 import socket
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib import request, error
 from urllib.parse import urlparse, urlunparse
 
@@ -123,21 +127,102 @@ def detect(target: str) -> dict | None:
     return None
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print(f"Usage: {argv[0]} <domain>", file=sys.stderr)
-        return 2
-
-    for target in normalize_targets(argv[1]):
+def scan_one(domain: str) -> tuple[str, dict | None]:
+    """Scan a single domain, trying https then http when no scheme is given."""
+    for target in normalize_targets(domain):
         finding = detect(target)
         if finding:
-            version = finding["version"] or "unknown"
-            print(f"[+] phpMyAdmin detected: {finding['url']} (status={finding['status']}, version={version})")
-            return 0
+            return domain, finding
+    return domain, None
 
-    print("[-] phpMyAdmin not detected")
-    return 1
+
+def format_result(domain: str, finding: dict | None) -> str:
+    if finding:
+        version = finding["version"] or "unknown"
+        return f"[+] {domain} -> {finding['url']} (status={finding['status']}, version={version})"
+    return f"[-] {domain} -> phpMyAdmin not detected"
+
+
+def load_domains_from_file(path: str) -> list[str]:
+    """Load one-domain-per-line from a file or '-' for stdin. Skips blanks/# comments."""
+    stream = sys.stdin if path == "-" else open(path, "r", encoding="utf-8", errors="ignore")
+    try:
+        domains = []
+        for line in stream:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            domains.append(line)
+        return domains
+    finally:
+        if stream is not sys.stdin:
+            stream.close()
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="detect_phpmyadmin.py",
+        description="Detect phpMyAdmin installations on one or many domains.",
+    )
+    parser.add_argument("domains", nargs="*", help="One or more domains/URLs to scan.")
+    parser.add_argument("-f", "--file", help="Read domains from FILE (one per line, '-' for stdin).")
+    parser.add_argument("-t", "--threads", type=int, default=10,
+                        help="Concurrent workers for batch scans (default: 10).")
+    parser.add_argument("-o", "--output", help="Append findings to OUTPUT file as well as printing them.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv[1:])
+
+    domains: list[str] = list(args.domains)
+    if args.file:
+        domains.extend(load_domains_from_file(args.file))
+
+    seen, ordered = set(), []
+    for domain in domains:
+        if domain not in seen:
+            seen.add(domain)
+            ordered.append(domain)
+    domains = ordered
+
+    if not domains:
+        print("Usage: detect_phpmyadmin.py [-f FILE] [-t N] [-o OUT] [domain ...]", file=sys.stderr)
+        return 2
+
+    out_fp = open(args.output, "a", encoding="utf-8") if args.output else None
+    found_any = False
+    try:
+        if len(domains) == 1:
+            domain, finding = scan_one(domains[0])
+            line = format_result(domain, finding)
+            print(line)
+            if out_fp:
+                out_fp.write(line + "\n")
+            found_any = finding is not None
+        else:
+            workers = max(1, min(args.threads, len(domains)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(scan_one, d): d for d in domains}
+                for future in as_completed(futures):
+                    domain, finding = future.result()
+                    line = format_result(domain, finding)
+                    print(line, flush=True)
+                    if out_fp:
+                        out_fp.write(line + "\n")
+                        out_fp.flush()
+                    if finding:
+                        found_any = True
+    finally:
+        if out_fp:
+            out_fp.close()
+
+    return 0 if found_any else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        print("\n[!] interrupted", file=sys.stderr)
+        sys.exit(130)
